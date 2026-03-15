@@ -27,7 +27,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.DigestUtils;
 
 /**
- * 用户服务实现
+ * 用户服务实现类
+ * 实现了用户注册、登录、注销等核心功能
  *
  * @author V001
  * @from
@@ -41,6 +42,13 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
      */
     public static final String SALT = "yupi";
 
+    /**
+     * 用户注册方法
+     * @param userAccount 用户账号
+     * @param userPassword 用户密码
+     * @param checkPassword 校验密码
+     * @return 新注册用户的ID
+     */
     @Override
     public long userRegister(String userAccount, String userPassword, String checkPassword) {
         // 1. 校验
@@ -80,6 +88,13 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     }
 
     @Override
+    /**
+     * 用户登录方法
+     * @param userAccount 用户账号
+     * @param userPassword 用户密码
+     * @param request HTTP请求对象，用于会话管理
+     * @return LoginUserVO 包含用户登录信息的视图对象
+     */
     public LoginUserVO userLogin(String userAccount, String userPassword, HttpServletRequest request) {
         // 1. 校验
         if (StringUtils.isAnyBlank(userAccount, userPassword)) {

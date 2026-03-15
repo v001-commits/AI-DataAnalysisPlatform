@@ -1,5 +1,6 @@
 package com.v001.springbootinit.controller;
 
+import cn.hutool.core.io.FileUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.v001.springbootinit.annotation.AuthCheck;
@@ -11,6 +12,7 @@ import com.v001.springbootinit.constant.CommonConstant;
 import com.v001.springbootinit.constant.UserConstant;
 import com.v001.springbootinit.exception.BusinessException;
 import com.v001.springbootinit.exception.ThrowUtils;
+import com.v001.springbootinit.manager.RedisLimiterManager;
 import com.v001.springbootinit.model.dto.chart.*;
 import com.v001.springbootinit.model.entity.Chart;
 import com.v001.springbootinit.model.entity.User;
@@ -29,6 +31,8 @@ import org.springframework.web.multipart.MultipartFile;
 
 import javax.annotation.Resource;
 import javax.servlet.http.HttpServletRequest;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * 帖子接口
@@ -46,6 +50,9 @@ public class ChartController {
 
     @Resource
     private UserService userService;
+
+    @Resource
+    private RedisLimiterManager redisLimiterManager;
 
     // region 增删改查
 
@@ -158,25 +165,34 @@ public class ChartController {
 
     /**
      * 分页获取当前用户创建的资源列表
+     * 该接口用于获取当前用户创建的资源列表，支持分页查询
      *
-     * @param chartQueryRequest
-     * @param request
-     * @return
+     * @param chartQueryRequest 分页查询条件封装对象，包含查询参数和分页信息
+     * @param request           HTTP请求对象，用于获取当前登录用户信息
+     * @return 返回分页查询结果，包含资源列表和分页信息
      */
     @PostMapping("/my/list/page")
     public BaseResponse<Page<Chart>> listMychartByPage(@RequestBody ChartQueryRequest chartQueryRequest,
                                                        HttpServletRequest request) {
+        // 参数校验：查询请求对象不能为空
         if (chartQueryRequest == null) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR);
         }
+        // 获取当前登录用户信息
         User loginUser = userService.getLoginUser(request);
+        // 设置查询条件中的用户ID为当前登录用户ID
         chartQueryRequest.setUserId(loginUser.getId());
-        long current = chartQueryRequest.getCurrent();
-        long size = chartQueryRequest.getPageSize();
-        // 限制爬虫
+
+
+        // 获取分页参数
+        long current = chartQueryRequest.getCurrent();  // 当前页码
+        long size = chartQueryRequest.getPageSize();    // 每页大小
+        // 限制爬虫：每页大小不能超过20条记录
         ThrowUtils.throwIf(size > 20, ErrorCode.PARAMS_ERROR);
+        // 执行分页查询
         Page<Chart> chartPage = chartService.page(new Page<>(current, size),
                 getQueryWrapper(chartQueryRequest));
+        // 返回查询结果
         return ResultUtils.success(chartPage);
     }
 
@@ -234,14 +250,28 @@ public class ChartController {
         ThrowUtils.throwIf(StringUtils.isBlank(goal), ErrorCode.PARAMS_ERROR, "目标为空");
         ThrowUtils.throwIf(StringUtils.isBlank(name) && name.length() > 100, ErrorCode.PARAMS_ERROR, "名字过长");
 
+        //校验文件
+        //校验文件名
+        String originalFilename = multipartFile.getOriginalFilename();
+        String suffix = FileUtil.getSuffix(originalFilename);
+        final List<String> validFileSuffixList = Arrays.asList("xls", "xlsx", "png", "jpg", "svg", "webp", "jpeg", "doc", "docx");
+        ThrowUtils.throwIf(!validFileSuffixList.contains(suffix), ErrorCode.PARAMS_ERROR, "文件格式不支持");
+        //校验文件大小
+        long size = multipartFile.getSize();
+        final long maxSize = 1024 * 1024L;
+        ThrowUtils.throwIf(size > maxSize, ErrorCode.PARAMS_ERROR, "文件大小不能超过1MB");
+
+        //限流判断，每个用户一个限流器
+        redisLimiterManager.doRateLimiter("genChartByAI_"+loginUser.getId());
+
         final String prompt = "你是一个数据分析师和前端开发专家，接下来我会按照以下格式给你提供内容：\n" +
                 "分析需求：\n" +
                 "{数据分析的需求或目标}\n" +
                 "原始数据：\n" +
                 "{csv格式的原始数据，用,作为分隔符}\n" +
-                "请根据这两部分内容，按照以下指定格式生成内容（此外不要输出任何多余的开头、结尾、注释）\n" +
+                "请根据这两部分内容，按照以下指定格式生成内容（此外不要输出任何如```json等的多余的开头、结尾、注释！！！）\n" +
                 "【【【【【\n" +
-                "{前端Echarts V5的配置对象js代码，合理地将数据进行可视化，不要生成任何多余的内容，比如注释}\n" +
+                "{前端Echarts V5的option配置对象的json代码，合理地将数据进行可视化，对于图表要有图例，不要生成任何多余的内容，比如注释}\n" +
                 "【【【【【\n" +
                 "{明确的数据分析结论、越详细越好，不要生成多余的注释}";
 
@@ -330,15 +360,20 @@ public class ChartController {
 
     /**
      * 获取查询包装类
+     * 根据查询请求参数构建QueryWrapper对象，用于数据库查询条件的封装
+
      *
-     * @param chartQueryRequest
-     * @return
+     * @param chartQueryRequest 图表查询请求对象，包含查询条件
+     * @return QueryWrapper<Chart> 构建好的查询包装类，用于后续数据库查询操作
      */
     private QueryWrapper<Chart> getQueryWrapper(ChartQueryRequest chartQueryRequest) {
+        // 创建一个新的QueryWrapper对象，用于构建查询条件
         QueryWrapper<Chart> queryWrapper = new QueryWrapper<>();
+        // 如果查询请求为空，直接返回空的QueryWrapper
         if (chartQueryRequest == null) {
             return queryWrapper;
         }
+        // 从查询请求中获取各个查询条件的值
         Long id = chartQueryRequest.getId();
         String name = chartQueryRequest.getName();
         String goal = chartQueryRequest.getGoal();
@@ -347,13 +382,21 @@ public class ChartController {
         String sortField = chartQueryRequest.getSortField();
         String sortOrder = chartQueryRequest.getSortOrder();
 
+        // 添加ID查询条件，只有当ID不为空且大于0时才添加
         queryWrapper.eq(id != null && id > 0, "id", id);
+        // 添加名称模糊查询条件，只有当名称不为空时才添加
         queryWrapper.like(StringUtils.isNotBlank(name), "name", name);
+        // 添加目标查询条件，只有当目标不为空时才添加
         queryWrapper.eq(StringUtils.isNotBlank(goal), "goal", goal);
+        // 添加图表类型查询条件，只有当图表类型不为空时才添加
         queryWrapper.eq(StringUtils.isNotBlank(chartType), "chartType", chartType);
+        // 添加用户ID查询条件，只有当用户ID不为空时才添加
         queryWrapper.eq(ObjectUtils.isNotEmpty(userId), "userId", userId);
+        // 添加未删除条件，查询未被标记为删除的记录
         queryWrapper.eq("isDelete", false);
+        // 添加排序条件，根据指定的字段和排序方式进行排序
         queryWrapper.orderBy(SqlUtils.validSortField(sortField), sortOrder.equals(CommonConstant.SORT_ORDER_ASC), sortField);
+        // 返回构建好的QueryWrapper对象
         return queryWrapper;
     }
 
