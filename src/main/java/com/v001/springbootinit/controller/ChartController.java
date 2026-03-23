@@ -4,6 +4,8 @@ import cn.hutool.core.io.FileUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.v001.springbootinit.annotation.AuthCheck;
+import com.v001.springbootinit.bizmq.BiMessageConsumer;
+import com.v001.springbootinit.bizmq.BiMessageProducer;
 import com.v001.springbootinit.common.BaseResponse;
 import com.v001.springbootinit.common.DeleteRequest;
 import com.v001.springbootinit.common.ErrorCode;
@@ -58,6 +60,9 @@ public class ChartController {
 
     @Resource
     private ThreadPoolExecutor threadPoolExecutor;
+
+    @Resource
+    private BiMessageProducer biMessageProducer;
 
     // region 增删改查
 
@@ -362,6 +367,162 @@ public class ChartController {
 //            }
 //        }
     }
+
+    /**
+     * 智能分析（异步消息队列）
+     * 该接口用于接收用户上传的文件和智能分析需求，通过AI生成图表和分析结果
+     *
+     * @param multipartFile       用户上传的文件，支持多种格式
+     * @param genChartByAiRequest 包含图表名称、分析目标和图表类型的请求对象
+     * @param request             HTTP请求对象，用于获取当前登录用户信息
+     * @return 返回包含图表ID的响应对象
+     */
+    @PostMapping("/gen/async/mq")
+    public BaseResponse<BiResponse> genChartByAiAsyncMq(@RequestPart("file") MultipartFile multipartFile,
+                                                      GenChartByAiRequest genChartByAiRequest, HttpServletRequest request) {
+
+        //获取当前用户
+        User loginUser = userService.getLoginUser(request);
+        String name = genChartByAiRequest.getName();
+        String goal = genChartByAiRequest.getGoal();
+        String chartType = genChartByAiRequest.getChartType();
+
+        //校验
+        ThrowUtils.throwIf(StringUtils.isBlank(goal), ErrorCode.PARAMS_ERROR, "目标为空");
+        ThrowUtils.throwIf(StringUtils.isBlank(name) && name.length() > 100, ErrorCode.PARAMS_ERROR, "名字过长");
+
+        //校验文件
+        //校验文件名
+        String originalFilename = multipartFile.getOriginalFilename();
+        String suffix = FileUtil.getSuffix(originalFilename);
+        final List<String> validFileSuffixList = Arrays.asList("xls", "xlsx", "png", "jpg", "svg", "webp", "jpeg", "doc", "docx");
+        ThrowUtils.throwIf(!validFileSuffixList.contains(suffix), ErrorCode.PARAMS_ERROR, "文件格式不支持");
+        //校验文件大小
+        long size = multipartFile.getSize();
+        final long maxSize = 1024 * 1024L;
+        ThrowUtils.throwIf(size > maxSize, ErrorCode.PARAMS_ERROR, "文件大小不能超过1MB");
+
+        //限流判断，每个用户一个限流器
+        redisLimiterManager.doRateLimiter("genChartByAI_" + loginUser.getId());
+
+        final String prompt = "你是一个数据分析师和前端开发专家，接下来我会按照以下格式给你提供内容：\n" +
+                "分析需求：\n" +
+                "{数据分析的需求或目标}\n" +
+                "原始数据：\n" +
+                "{csv格式的原始数据，用,作为分隔符}\n" +
+                "请根据这两部分内容，按照以下指定格式生成内容，所生成的内容不要包含任何如```json等的多余的开头、结尾、注释！！！\n" +
+                "【【【【【\n" +
+                "{前端Echarts V5的option配置对象的json代码，合理地将数据进行可视化，对于图表要有图例，不要生成任何如```json等的多余的开头、结尾以及多余的内容，比如注释}\n" +
+                "【【【【【\n" +
+                "{明确的数据分析结论、越详细越好，不要生成多余的注释，如大标题、分标题不要出现#、*等，输出符合正常书写文字}";
+
+
+        //用户输入
+        StringBuilder userInput = new StringBuilder();
+        userInput.append(prompt).append("\n");
+        userInput.append("分析需求：").append("\n");
+
+        //拼接分析目标
+        String userGoal = goal;
+        if (StringUtils.isNotBlank(chartType)) {
+            userGoal += "请使用" + chartType;
+        }
+        if (StringUtils.isNotBlank(name)) {
+            userGoal += "并将图表命名为" + name;
+        }
+        userInput.append(userGoal).append("\n");
+        userInput.append("原始数据：").append("\n");
+        //压缩后的数据
+        String csvData = ExcelUtils.excelToCsv(multipartFile);
+        userInput.append(csvData).append("\n");
+
+
+        //保存到数据库中
+        Chart chart = new Chart();
+        chart.setName(name);
+        chart.setGoal(goal);
+        chart.setChartData(csvData);
+        chart.setChartType(chartType);
+        chart.setStatus("wait");
+
+        chart.setUserId(loginUser.getId());
+
+        boolean saveResult = chartService.save(chart);
+        ThrowUtils.throwIf(!saveResult, ErrorCode.SYSTEM_ERROR, "保存失败");
+
+        long newChartId = chart.getId();
+        // todo 处理任务队列满了后抛异常的情况
+        CompletableFuture.runAsync(() -> {
+            /*Chart updateChart = new Chart();
+            updateChart.setId(chart.getId());
+            updateChart.setStatus("running");
+            boolean b = chartService.updateById(updateChart);
+            if (!b) {
+//                throw new BusinessException(ErrorCode.OPERATION_ERROR, "更新状态失败");
+                handleChartUpdateError(chart.getId(), "更新图表执行状态失败");
+                return;
+            }
+
+            //调用AI
+            String result = Ultra.doChart(userInput.toString());
+            String[] splits = result.split("【【【【【");
+            if (splits.length < 3) {
+//                throw new BusinessException(ErrorCode.SYSTEM_ERROR, "AI生成错误");
+                handleChartUpdateError(chart.getId(), "AI生成错误");
+                return;
+            }
+            String genChart = splits[1];
+            String genResult = splits[2];
+            //防止生成的json代码中含有"```json"，导致前端解析错误
+            genChart.replace("```json", "");
+
+            //更新状态
+            Chart updateChartResult = new Chart();
+            updateChartResult.setId(chart.getId());
+            updateChartResult.setGenChart(genChart);
+            updateChartResult.setGenResult(genResult);
+            updateChartResult.setStatus("succeed");
+            boolean bResult = chartService.updateById(updateChartResult);
+            if (!bResult) {
+//                throw new BusinessException(ErrorCode.OPERATION_ERROR, "更新状态失败");
+                handleChartUpdateError(chart.getId(), "更新图表成功状态失败");
+                return;
+            }*/
+        }, threadPoolExecutor);
+        biMessageProducer.sendMessage(String.valueOf(newChartId));
+
+        BiResponse biResponse = new BiResponse();
+//        biResponse.setGenChart(genChart);
+//        biResponse.setGenResult(genResult);
+        biResponse.setChartId(newChartId);
+
+        return ResultUtils.success(biResponse);
+
+
+//
+//        User loginUser = userService.getLoginUser(request);
+//        // 文件目录：根据业务、用户来划分
+//        String uuid = RandomStringUtils.randomAlphanumeric(8);
+//        String filename = uuid + "-" + multipartFile.getOriginalFilename();
+//        File file = null;
+//        try {
+//
+//            // 返回可访问地址
+//            return ResultUtils.success("1");
+//        } catch (Exception e) {
+////            log.error("file upload error, filepath = " + filepath, e);
+//            throw new BusinessException(ErrorCode.SYSTEM_ERROR, "上传失败");
+//        } finally {
+//            if (file != null) {
+//                // 删除临时文件
+//                boolean delete = file.delete();
+//                if (!delete) {
+////                    log.error("file delete error, filepath = {}", filepath);
+//                }
+//            }
+//        }
+    }
+
 
     /**
      * 智能分析（异步）
